@@ -1,23 +1,17 @@
 """
-Extractor for conidia drawings from scientific PDF publications on
-aquatic hyphomycetes.
+Pipeline v8 for extracting and classifying conidia from scientific PDFs.
 
-Automates the pipeline:
-1. Iterate PDFs in a directory
-2. Extract plate images (drawings) from each page
-3. Apply threshold, denoise, enhance contrast
-4. Segment individual conidia via OpenCV contour detection
-5. Attempt species name extraction from captions via OCR
-6. Save isolated PNG images ready for analysis or vectorisation
-
-Usage:
-    python src/preprocessing/extract_conidia_drawings.py --input data/pdfs/ --output data/conidia/
-    python src/preprocessing/extract_conidia_drawings.py --input data/pdfs/ --filter Araujo
-    python src/preprocessing/extract_conidia_drawings.py --input data/pdfs/ --dpi 600
+Processes aquatic hyphomycete taxonomic publications to extract individual
+conidium drawings, classify them by morphotype using the knowledge graph,
+filter by quality metrics, and output a production-ready ML training dataset
+organized by morphotype in ImageFolder-compatible structure.
 """
 
+import csv
+import json
 import logging
 import re
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Optional
 
@@ -27,33 +21,94 @@ import numpy as np
 from tqdm import tqdm
 
 try:
-    import fitz  # PyMuPDF
+    import fitz
 except ImportError:
     fitz = None
 
-try:
-    import pytesseract
-except ImportError:
-    pytesseract = None
+from preprocessing.morphotype_lookup import MorphotypeLookup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-# Regex for binomial nomenclature (Genus species).
-# Requires genus >= 4 chars, epithet >= 4 chars, and the epithet must NOT be
-# followed by a hyphen (to avoid matching "marchalianum-like" style suffixes).
-_BINOMIAL_RE = re.compile(
-    r"\b([A-Z][a-z]{3,})\s+([a-z]{4,})\b(?!-)"
-)
+_BINOMIAL_RE = re.compile(r"\b([A-Z][a-z]{3,})\s+([a-z]{4,})\b(?!-)")
 
 
-class ConidiaDrawingExtractor:
-    """
-    Extracts individual conidia drawings from scientific PDF plates.
+@dataclass
+class TaxonomyResult:
+    """Parsed taxonomy from page/image metadata."""
+    genus: Optional[str] = None
+    species: Optional[str] = None
+    morphotype: str = "unknown"
 
-    Designed for black-ink drawings on white background, typical of
-    aquatic hyphomycete taxonomic publications.
-    """
+
+@dataclass
+class CropMetadata:
+    """Metadata for a single extracted conidium crop."""
+    crop_id: str
+    genus: Optional[str]
+    species: Optional[str]
+    morphotype: str
+    laplacian_variance: float
+    ink_density: float
+    quality_pass: bool
+    page_index: int
+    image_index: int
+    contour_index: int
+    source_pdf: str
+
+
+@dataclass
+class OutputConfig:
+    """Configuration for output directory structure."""
+    output_dir: Path
+    create_labeled: bool = False
+    create_metadata_csv: bool = True
+    create_report_json: bool = True
+
+    @property
+    def dataset_dir(self) -> Path:
+        return self.output_dir / "dataset"
+
+    @property
+    def labeled_dir(self) -> Path:
+        return self.output_dir / "labeled"
+
+    @property
+    def metadata_csv_path(self) -> Path:
+        return self.output_dir / "metadata.csv"
+
+    @property
+    def report_json_path(self) -> Path:
+        return self.output_dir / "extraction_report.json"
+
+
+@dataclass
+class PdfExtractionResult:
+    """Results from processing a single PDF."""
+    pdf_name: str
+    pages_processed: int = 0
+    images_extracted: int = 0
+    conidia_extracted: int = 0
+    conidia_quality_pass: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BatchExtractionResult:
+    """Aggregate results from batch processing."""
+    pdfs_total: int
+    pdfs_processed: int = 0
+    pdfs_failed: int = 0
+    total_pages: int = 0
+    total_images: int = 0
+    total_conidia: int = 0
+    total_quality_pass: int = 0
+    morphotype_counts: dict[str, int] = field(default_factory=dict)
+    per_pdf_results: list[PdfExtractionResult] = field(default_factory=list)
+
+
+class ConidiaDrawingExtractorV8:
+    """v8 Pipeline: extract, classify, and validate conidia for ML training."""
 
     def __init__(
         self,
@@ -63,24 +118,16 @@ class ConidiaDrawingExtractor:
         min_solidity: float = 0.1,
         max_aspect_ratio: float = 20.0,
         pad_fraction: float = 0.12,
-        output_size: Optional[tuple[int, int]] = None,
-        min_image_area: int = 10000,
+        output_size: tuple[int, int] = (224, 224),
+        min_laplacian_variance: float = 100.0,
+        min_ink_density: float = 0.05,
+        max_ink_density: float = 0.95,
+        enable_watershed: bool = True,
+        enable_grid_split: bool = True,
+        morphotype_lookup: Optional[MorphotypeLookup] = None,
     ):
-        """
-        Args:
-            dpi: Resolution for PDF page rasterisation.
-            min_area: Minimum contour area (px^2) to accept as a conidium.
-            max_area: Maximum contour area (px^2).
-            min_solidity: Minimum solidity (area / convex-hull area).
-            max_aspect_ratio: Maximum bounding-box aspect ratio.
-            pad_fraction: Fractional padding around each extracted conidium.
-            output_size: If set, resize each crop to (H, W). None keeps original.
-            min_image_area: Minimum area for an embedded image to be considered a plate.
-        """
         if fitz is None:
-            raise ImportError(
-                "PyMuPDF is required. Install with: pip install PyMuPDF"
-            )
+            raise ImportError("PyMuPDF is required. Install with: pip install PyMuPDF")
 
         self.dpi = dpi
         self.min_area = min_area
@@ -89,29 +136,26 @@ class ConidiaDrawingExtractor:
         self.max_aspect_ratio = max_aspect_ratio
         self.pad_fraction = pad_fraction
         self.output_size = output_size
-        self.min_image_area = min_image_area
-
-    # ------------------------------------------------------------------
-    # PDF discovery
-    # ------------------------------------------------------------------
+        self.min_laplacian_variance = min_laplacian_variance
+        self.min_ink_density = min_ink_density
+        self.max_ink_density = max_ink_density
+        self.enable_watershed = enable_watershed
+        self.enable_grid_split = enable_grid_split
+        self.morphotype_lookup = morphotype_lookup or MorphotypeLookup()
 
     def list_pdfs(self, directory: Path, filter_name: Optional[str] = None) -> list[Path]:
-        """List PDF files in *directory*, optionally filtering by substring."""
+        """List PDF files, optionally filtering by substring."""
         pdfs = sorted(directory.glob("*.pdf")) + sorted(directory.glob("*.PDF"))
         if filter_name:
             pdfs = [p for p in pdfs if filter_name.lower() in p.stem.lower()]
-        logger.info(f"Found {len(pdfs)} PDF(s) in {directory}" +
+        logger.info(f"Found {len(pdfs)} PDF(s)" +
                      (f" (filter='{filter_name}')" if filter_name else ""))
         return pdfs
 
-    # ------------------------------------------------------------------
-    # Image extraction from PDF
-    # ------------------------------------------------------------------
-
     def _pixmap_to_numpy(self, pixmap: "fitz.Pixmap") -> np.ndarray:
-        """Convert a PyMuPDF Pixmap to a NumPy BGR array."""
+        """Convert PyMuPDF Pixmap to NumPy BGR array."""
         if pixmap.alpha:
-            pixmap = fitz.Pixmap(fitz.csRGB, pixmap)  # drop alpha
+            pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
         data = np.frombuffer(pixmap.samples, dtype=np.uint8)
         img = data.reshape(pixmap.height, pixmap.width, pixmap.n)
         if img.shape[2] == 3:
@@ -121,17 +165,10 @@ class ConidiaDrawingExtractor:
     def extract_images_from_page(
         self, page: "fitz.Page", page_index: int
     ) -> list[np.ndarray]:
-        """
-        Extract plate images from a PDF page.
-
-        Uses two strategies:
-        1. Extract embedded images via ``page.get_images()``
-        2. If no large images found, rasterise the full page
-        """
+        """Extract plate images from PDF page (embedded + rasterization fallback)."""
         doc = page.parent
         images: list[np.ndarray] = []
 
-        # Strategy 1: embedded images
         for img_info in page.get_images(full=True):
             xref = img_info[0]
             try:
@@ -141,26 +178,21 @@ class ConidiaDrawingExtractor:
                 img_bytes = base_image["image"]
                 arr = np.frombuffer(img_bytes, dtype=np.uint8)
                 img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                if img is not None and img.shape[0] * img.shape[1] >= self.min_image_area:
+                if img is not None and img.shape[0] * img.shape[1] >= 10000:
                     images.append(img)
             except Exception as exc:
                 logger.debug(f"Page {page_index + 1}, xref {xref}: {exc}")
 
-        # Strategy 2: full-page rasterisation
         if not images:
             zoom = self.dpi / 72.0
             mat = fitz.Matrix(zoom, zoom)
             pix = page.get_pixmap(matrix=mat)
             img = self._pixmap_to_numpy(pix)
-            if img.shape[0] * img.shape[1] >= self.min_image_area:
+            if img.shape[0] * img.shape[1] >= 10000:
                 images.append(img)
-                logger.debug(f"Page {page_index + 1}: rasterised at {self.dpi} DPI")
+                logger.debug(f"Page {page_index + 1}: rasterized at {self.dpi} DPI")
 
         return images
-
-    # ------------------------------------------------------------------
-    # Image processing & segmentation
-    # ------------------------------------------------------------------
 
     def preprocess(self, img: np.ndarray) -> np.ndarray:
         """Convert to grayscale, enhance contrast, reduce noise."""
@@ -169,31 +201,33 @@ class ConidiaDrawingExtractor:
         else:
             gray = img.copy()
 
-        # CLAHE for local contrast enhancement
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
-
-        # Light Gaussian blur to reduce scanning noise
         denoised = cv2.GaussianBlur(enhanced, (3, 3), 0)
-
         return denoised
 
     def binarise(self, gray: np.ndarray) -> np.ndarray:
-        """Otsu binarisation (inverted: foreground = white)."""
+        """Otsu binarization (inverted: foreground = white)."""
         _, binary = cv2.threshold(
             gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
         )
-
-        # Morphological close to bridge small gaps, then open to remove specks
         kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel_close, iterations=2)
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel_open, iterations=1)
-
         return binary
 
+    def remove_text_regions(self, binary: np.ndarray) -> np.ndarray:
+        """Remove thin text strokes using stroke width analysis."""
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        eroded = cv2.erode(binary, kernel, iterations=2)
+        dilated = cv2.dilate(eroded, kernel, iterations=1)
+        text_mask = cv2.absdiff(binary, dilated)
+        result = cv2.bitwise_and(binary, cv2.bitwise_not(text_mask))
+        return result
+
     def find_conidia_contours(self, binary: np.ndarray) -> list[np.ndarray]:
-        """Find and filter contours that are likely individual conidia."""
+        """Find and filter contours likely to be individual conidia."""
         contours, _ = cv2.findContours(
             binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
@@ -219,8 +253,56 @@ class ConidiaDrawingExtractor:
 
         return valid
 
+    def split_merged_conidia(self, binary: np.ndarray) -> np.ndarray:
+        """Use watershed algorithm to split merged or touching conidia."""
+        if self.enable_watershed:
+            dist_transform = cv2.distanceTransform(binary, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            _, sure_fg = cv2.threshold(dist_transform, 0.7 * dist_transform.max(), 255, 0)
+            sure_fg = np.uint8(sure_fg)
+
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            sure_bg = cv2.dilate(binary, kernel, iterations=3)
+            unknown = cv2.subtract(sure_bg, sure_fg)
+
+            _, markers = cv2.connectedComponents(sure_fg)
+            markers = markers + 1
+            markers[unknown == 255] = 0
+
+            img_color = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+            markers = cv2.watershed(img_color, markers)
+
+            split_binary = np.zeros_like(binary)
+            for marker in np.unique(markers):
+                if marker > 1:
+                    split_binary[markers == marker] = 255
+
+            return split_binary
+        return binary
+
+    def grid_split_dense_plate(self, binary: np.ndarray, grid_size: int = 4) -> np.ndarray:
+        """Divide dense plate into grid and process each cell."""
+        if not self.enable_grid_split:
+            return binary
+
+        h, w = binary.shape
+        cell_h = h // grid_size
+        cell_w = w // grid_size
+
+        result = np.zeros_like(binary)
+        for i in range(grid_size):
+            for j in range(grid_size):
+                y1, y2 = i * cell_h, (i + 1) * cell_h
+                x1, x2 = j * cell_w, (j + 1) * cell_w
+                cell = binary[y1:y2, x1:x2]
+
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                processed = cv2.morphologyEx(cell, cv2.MORPH_OPEN, kernel, iterations=1)
+                result[y1:y2, x1:x2] = processed
+
+        return result
+
     def extract_crop(self, gray: np.ndarray, contour: np.ndarray) -> np.ndarray:
-        """Extract a padded crop around *contour* from the grayscale image."""
+        """Extract padded crop around contour, optionally resize to output_size."""
         x, y, w, h = cv2.boundingRect(contour)
 
         pad_x = int(w * self.pad_fraction)
@@ -233,25 +315,52 @@ class ConidiaDrawingExtractor:
         crop = gray[y1:y2, x1:x2]
 
         if self.output_size is not None:
-            th, tw = self.output_size
-            ch, cw = crop.shape[:2]
-            scale = min(tw / max(cw, 1), th / max(ch, 1))
-            new_w = int(cw * scale)
-            new_h = int(ch * scale)
-            resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-            canvas = np.full((th, tw), 255, dtype=np.uint8)
-            y_off = (th - new_h) // 2
-            x_off = (tw - new_w) // 2
-            canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
-            return canvas
+            crop = self.resize_to_output(crop)
 
         return crop
+
+    def resize_to_output(self, crop: np.ndarray) -> np.ndarray:
+        """Resize crop to output_size with aspect-ratio preservation and white canvas padding."""
+        th, tw = self.output_size
+        ch, cw = crop.shape[:2]
+
+        scale = min(tw / max(cw, 1), th / max(ch, 1))
+        new_w = int(cw * scale)
+        new_h = int(ch * scale)
+
+        resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        canvas = np.full((th, tw), 255, dtype=np.uint8)
+        y_off = (th - new_h) // 2
+        x_off = (tw - new_w) // 2
+        canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
+
+        return canvas
+
+    def assess_quality(self, crop: np.ndarray) -> tuple[float, float, bool]:
+        """Assess crop quality via Laplacian variance (blur) and ink density (content)."""
+        laplacian = cv2.Laplacian(crop, cv2.CV_64F)
+        laplacian_variance = laplacian.var()
+
+        foreground_pixels = np.count_nonzero(crop < 200)
+        total_pixels = crop.size
+        ink_density = foreground_pixels / max(total_pixels, 1)
+
+        passes = (
+            laplacian_variance >= self.min_laplacian_variance
+            and self.min_ink_density <= ink_density <= self.max_ink_density
+        )
+
+        return laplacian_variance, ink_density, passes
 
     def segment_image(self, img: np.ndarray) -> list[np.ndarray]:
         """Full segmentation pipeline on a single plate image."""
         gray = self.preprocess(img)
         binary = self.binarise(gray)
+        binary = self.remove_text_regions(binary)
+        binary = self.split_merged_conidia(binary)
+        binary = self.grid_split_dense_plate(binary)
+
         contours = self.find_conidia_contours(binary)
 
         crops: list[np.ndarray] = []
@@ -261,124 +370,199 @@ class ConidiaDrawingExtractor:
 
         return crops
 
-    # ------------------------------------------------------------------
-    # Species name extraction (OCR)
-    # ------------------------------------------------------------------
-
-    def extract_species_name(self, page: "fitz.Page") -> Optional[str]:
-        """
-        Try to extract a binomial species name from the page text.
-
-        First uses PyMuPDF's built-in text extraction. Falls back to
-        Tesseract OCR if no name is found and pytesseract is available.
-        """
-        text = page.get_text()
-        name = self._parse_binomial(text)
-        if name:
-            return name
-
-        # Fallback: OCR on the rasterised page
-        if pytesseract is not None:
-            try:
-                zoom = self.dpi / 72.0
-                mat = fitz.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat)
-                img = self._pixmap_to_numpy(pix)
-                ocr_text = pytesseract.image_to_string(img)
-                return self._parse_binomial(ocr_text)
-            except Exception as exc:
-                logger.debug(f"OCR fallback failed: {exc}")
-
-        return None
-
     @staticmethod
     def _parse_binomial(text: str) -> Optional[str]:
-        """Return the first ``Genus_species`` match, or None."""
+        """Return first 'Genus_species' match, or None."""
         match = _BINOMIAL_RE.search(text)
         if match:
             return f"{match.group(1)}_{match.group(2)}"
         return None
 
-    # ------------------------------------------------------------------
-    # PDF processing
-    # ------------------------------------------------------------------
+    def extract_species_name(self, page: "fitz.Page") -> Optional[str]:
+        """Extract binomial species name from page text."""
+        text = page.get_text()
+        return self._parse_binomial(text)
 
-    def process_pdf(self, pdf_path: Path, output_dir: Path) -> dict:
-        """
-        Process a single PDF: extract plates, segment conidia, save PNGs.
+    def resolve_taxonomy(self, species_name: Optional[str], pdf_stem: str) -> TaxonomyResult:
+        """Parse species name and resolve genus to morphotype."""
+        result = TaxonomyResult()
 
-        Returns a stats dict with page/image/conidium counts.
-        """
-        doc = fitz.open(str(pdf_path))
-        stats = {"pages": 0, "images": 0, "conidia": 0}
-        pdf_stem = pdf_path.stem
+        if species_name:
+            parts = species_name.split("_")
+            if len(parts) >= 1:
+                result.genus = parts[0]
+                if len(parts) >= 2:
+                    result.species = parts[1]
+        elif pdf_stem:
+            result.genus = pdf_stem.split("_")[0] if "_" in pdf_stem else pdf_stem
 
-        for page_idx in range(len(doc)):
-            page = doc[page_idx]
-            stats["pages"] += 1
+        if result.genus:
+            result.morphotype = self.morphotype_lookup.get_morphotype(result.genus)
+        else:
+            result.morphotype = "unknown"
 
-            species = self.extract_species_name(page) or pdf_stem
+        return result
 
-            plate_images = self.extract_images_from_page(page, page_idx)
-            for img_idx, plate in enumerate(plate_images):
-                stats["images"] += 1
-                crops = self.segment_image(plate)
+    def process_pdf(
+        self,
+        pdf_path: Path,
+        output_config: OutputConfig,
+        create_labeled: bool = False,
+    ) -> PdfExtractionResult:
+        """Process a single PDF: extract, segment, classify, and save conidia."""
+        result = PdfExtractionResult(pdf_name=pdf_path.name)
+        crops_metadata: list[CropMetadata] = []
 
-                for cond_idx, crop in enumerate(crops):
-                    filename = (
-                        f"{species}_pg{page_idx + 1:03d}"
-                        f"_img{img_idx:02d}_cond{cond_idx:02d}.png"
-                    )
-                    cv2.imwrite(str(output_dir / filename), crop)
-                    stats["conidia"] += 1
+        try:
+            doc = fitz.open(str(pdf_path))
+            pdf_stem = pdf_path.stem
 
-        doc.close()
-        return stats
+            for page_idx in range(len(doc)):
+                page = doc[page_idx]
+                result.pages_processed += 1
+
+                species = self.extract_species_name(page)
+                taxonomy = self.resolve_taxonomy(species, pdf_stem)
+
+                plate_images = self.extract_images_from_page(page, page_idx)
+                for img_idx, plate in enumerate(plate_images):
+                    result.images_extracted += 1
+                    crops = self.segment_image(plate)
+
+                    for cond_idx, crop in enumerate(crops):
+                        result.conidia_extracted += 1
+
+                        lap_var, ink_dens, quality_pass = self.assess_quality(crop)
+                        if quality_pass:
+                            result.conidia_quality_pass += 1
+
+                        crop_id = (
+                            f"{pdf_stem}_pg{page_idx + 1:03d}"
+                            f"_img{img_idx:02d}_cond{cond_idx:02d}"
+                        )
+
+                        morphotype_dir = output_config.dataset_dir / taxonomy.morphotype
+                        morphotype_dir.mkdir(parents=True, exist_ok=True)
+                        crop_path = morphotype_dir / f"{crop_id}.png"
+                        cv2.imwrite(str(crop_path), crop)
+
+                        if create_labeled:
+                            labeled_dir = output_config.labeled_dir
+                            labeled_dir.mkdir(parents=True, exist_ok=True)
+                            labeled_crop = crop.copy()
+                            if len(labeled_crop.shape) == 2:
+                                labeled_crop = cv2.cvtColor(labeled_crop, cv2.COLOR_GRAY2BGR)
+                            label_text = f"{taxonomy.genus or 'Unknown'} ({taxonomy.morphotype})"
+                            cv2.putText(
+                                labeled_crop, label_text, (5, 15),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1
+                            )
+                            labeled_path = labeled_dir / f"{crop_id}.png"
+                            cv2.imwrite(str(labeled_path), labeled_crop)
+
+                        metadata = CropMetadata(
+                            crop_id=crop_id,
+                            genus=taxonomy.genus,
+                            species=taxonomy.species,
+                            morphotype=taxonomy.morphotype,
+                            laplacian_variance=lap_var,
+                            ink_density=ink_dens,
+                            quality_pass=quality_pass,
+                            page_index=page_idx,
+                            image_index=img_idx,
+                            contour_index=cond_idx,
+                            source_pdf=pdf_path.name,
+                        )
+                        crops_metadata.append(metadata)
+
+            doc.close()
+
+            logger.info(
+                f"{pdf_path.name}: {result.pages_processed} pages, "
+                f"{result.images_extracted} images, {result.conidia_extracted} conidia"
+            )
+
+        except Exception as exc:
+            logger.error(f"Failed to process {pdf_path.name}: {exc}")
+            result.errors.append(str(exc))
+
+        if crops_metadata and output_config.create_metadata_csv:
+            with open(output_config.metadata_csv_path, "a", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=[
+                    "crop_id", "genus", "species", "morphotype", "laplacian_variance",
+                    "ink_density", "quality_pass", "page_index", "image_index",
+                    "contour_index", "source_pdf"
+                ])
+                for m in crops_metadata:
+                    writer.writerow(asdict(m))
+
+        return result
 
     def process_batch(
         self,
         input_dir: Path,
         output_dir: Path,
         filter_name: Optional[str] = None,
-    ) -> dict:
-        """
-        Process all PDFs in *input_dir*.
+        create_labeled: bool = False,
+    ) -> BatchExtractionResult:
+        """Process all PDFs in input_dir and generate output dataset."""
+        output_config = OutputConfig(
+            output_dir=output_dir,
+            create_labeled=create_labeled,
+            create_metadata_csv=True,
+            create_report_json=True,
+        )
 
-        Returns aggregate stats.
-        """
-        output_dir.mkdir(parents=True, exist_ok=True)
+        output_config.dataset_dir.mkdir(parents=True, exist_ok=True)
+        for morphotype in self.morphotype_lookup.all_morphotypes:
+            (output_config.dataset_dir / morphotype).mkdir(parents=True, exist_ok=True)
+
+        if output_config.create_metadata_csv:
+            with open(output_config.metadata_csv_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=[
+                    "crop_id", "genus", "species", "morphotype", "laplacian_variance",
+                    "ink_density", "quality_pass", "page_index", "image_index",
+                    "contour_index", "source_pdf"
+                ])
+                writer.writeheader()
+
         pdfs = self.list_pdfs(input_dir, filter_name)
-
-        totals = {
-            "pdfs_total": len(pdfs),
-            "pdfs_processed": 0,
-            "pages": 0,
-            "images": 0,
-            "conidia": 0,
-            "failed": 0,
-        }
+        result = BatchExtractionResult(pdfs_total=len(pdfs))
 
         for pdf_path in tqdm(pdfs, desc="Processing PDFs"):
-            try:
-                st = self.process_pdf(pdf_path, output_dir)
-                totals["pdfs_processed"] += 1
-                totals["pages"] += st["pages"]
-                totals["images"] += st["images"]
-                totals["conidia"] += st["conidia"]
-                logger.info(
-                    f"{pdf_path.name}: {st['pages']} pages, "
-                    f"{st['images']} images, {st['conidia']} conidia"
-                )
-            except Exception as exc:
-                logger.error(f"Failed to process {pdf_path.name}: {exc}")
-                totals["failed"] += 1
+            pdf_result = self.process_pdf(pdf_path, output_config, create_labeled)
+            result.per_pdf_results.append(pdf_result)
 
-        return totals
+            if pdf_result.errors:
+                result.pdfs_failed += 1
+            else:
+                result.pdfs_processed += 1
 
+            result.total_pages += pdf_result.pages_processed
+            result.total_images += pdf_result.images_extracted
+            result.total_conidia += pdf_result.conidia_extracted
+            result.total_quality_pass += pdf_result.conidia_quality_pass
 
-# ------------------------------------------------------------------
-# CLI
-# ------------------------------------------------------------------
+        for morphotype in self.morphotype_lookup.all_morphotypes:
+            morphotype_dir = output_config.dataset_dir / morphotype
+            count = len(list(morphotype_dir.glob("*.png")))
+            result.morphotype_counts[morphotype] = count
+
+        if output_config.create_report_json:
+            report_data = {
+                "pdfs_total": result.pdfs_total,
+                "pdfs_processed": result.pdfs_processed,
+                "pdfs_failed": result.pdfs_failed,
+                "total_pages": result.total_pages,
+                "total_images": result.total_images,
+                "total_conidia": result.total_conidia,
+                "total_quality_pass": result.total_quality_pass,
+                "morphotype_counts": result.morphotype_counts,
+            }
+            with open(output_config.report_json_path, "w") as f:
+                json.dump(report_data, f, indent=2)
+
+        return result
 
 
 @click.command()
@@ -390,13 +574,16 @@ class ConidiaDrawingExtractor:
 @click.option(
     "--output", "output_dir", default=None,
     type=click.Path(),
-    help="Output directory for extracted conidia PNGs (default: <input>/conidios_extraidos).",
+    help="Output directory (default: <input>/conidios_extraidos_v8).",
 )
-@click.option("--dpi", default=300, help="DPI for page rasterisation (default 300).")
-@click.option("--min-area", default=100, help="Minimum conidium contour area in px^2.")
-@click.option("--max-area", default=50000, help="Maximum conidium contour area in px^2.")
-@click.option("--filter", "filter_name", default=None, help="Substring filter for PDF filenames.")
-@click.option("--size", default=None, type=int, help="Resize output crops to SIZExSIZE.")
+@click.option("--dpi", default=300, help="DPI for page rasterization (default 300).")
+@click.option("--min-area", default=100, help="Minimum conidium area (px²).")
+@click.option("--max-area", default=50000, help="Maximum conidium area (px²).")
+@click.option("--filter", "filter_name", default=None, help="Filter PDFs by filename.")
+@click.option("--size", default=224, type=int, help="Output crop size (default 224).")
+@click.option("--labeled", is_flag=True, help="Create labeled crops for review.")
+@click.option("--no-watershed", is_flag=True, help="Disable watershed splitting.")
+@click.option("--no-grid-split", is_flag=True, help="Disable grid-based splitting.")
 def main(
     input_dir: str,
     output_dir: Optional[str],
@@ -404,36 +591,51 @@ def main(
     min_area: int,
     max_area: int,
     filter_name: Optional[str],
-    size: Optional[int],
+    size: int,
+    labeled: bool,
+    no_watershed: bool,
+    no_grid_split: bool,
 ):
     input_path = Path(input_dir)
-    output_path = Path(output_dir) if output_dir else input_path / "conidios_extraidos"
+    output_path = Path(output_dir) if output_dir else input_path / "conidios_extraidos_v8"
 
-    extractor = ConidiaDrawingExtractor(
+    extractor = ConidiaDrawingExtractorV8(
         dpi=dpi,
         min_area=min_area,
         max_area=max_area,
-        output_size=(size, size) if size else None,
+        output_size=(size, size),
+        enable_watershed=not no_watershed,
+        enable_grid_split=not no_grid_split,
     )
 
-    stats = extractor.process_batch(input_path, output_path, filter_name)
+    result = extractor.process_batch(input_path, output_path, filter_name, labeled)
 
     click.echo("")
-    click.echo("=" * 60)
-    click.echo("RESUMO DA EXECUCAO")
-    click.echo("=" * 60)
-    click.echo(f"PDFs processados: {stats['pdfs_processed']}/{stats['pdfs_total']}")
-    click.echo(f"Paginas analisadas: {stats['pages']}")
-    click.echo(f"Imagens extraidas: {stats['images']}")
-    click.echo(f"Conidios extraidos: {stats['conidia']}")
-    click.echo(f"Falhas: {stats['failed']}")
+    click.echo("=" * 70)
+    click.echo("RESUMO DA EXTRACAO V8")
+    click.echo("=" * 70)
+    click.echo(f"PDFs processados: {result.pdfs_processed}/{result.pdfs_total}")
+    click.echo(f"PDFs falhados: {result.pdfs_failed}")
+    click.echo(f"Paginas analisadas: {result.total_pages}")
+    click.echo(f"Imagens extraidas: {result.total_images}")
+    click.echo(f"Conidios extraidos: {result.total_conidia}")
+    click.echo(f"Conidios com qualidade OK: {result.total_quality_pass}")
+    click.echo("")
+    click.echo("Distribuicao por morfotipo:")
+    for morphotype, count in sorted(result.morphotype_counts.items()):
+        click.echo(f"  {morphotype:12s}: {count:4d}")
+    click.echo("")
     click.echo(f"Pasta de saida: {output_path}")
-    click.echo("=" * 60)
+    click.echo("=" * 70)
 
-    if stats["conidia"] > 0:
+    if result.total_conidia > 0:
         click.echo("\nProcessamento concluido!")
     else:
-        click.echo("\nNenhum conidio extraido. Verifique os PDFs e parametros.")
+        click.echo("\nNenhum conidio extraido. Verifique PDFs e parametros.")
+
+
+# Backward compatibility alias
+ConidiaDrawingExtractor = ConidiaDrawingExtractorV8
 
 
 if __name__ == "__main__":

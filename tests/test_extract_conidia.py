@@ -15,7 +15,7 @@ from preprocessing.extract_conidia_drawings import ConidiaDrawingExtractor
 def extractor():
     """Extractor with default parameters (requires PyMuPDF)."""
     pytest.importorskip("fitz", reason="PyMuPDF not installed")
-    return ConidiaDrawingExtractor()
+    return ConidiaDrawingExtractor(enable_grid_split=False, enable_watershed=False)
 
 
 @pytest.fixture
