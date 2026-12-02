@@ -1,0 +1,31 @@
+# v8 Conidia Extraction Pipeline Configuration
+# Centralized defaults for all extraction parameters
+# All parameters have sensible defaults in code, so this is optional
+
+extraction:
+  dpi: 300                    # PDF rasterization resolution
+  min_image_area: 10000       # Minimum embedded image area (px²)
+
+segmentation:
+  min_area: 100               # Minimum conidium contour area (px²)
+  max_area: 50000             # Maximum conidium contour area (px²)
+  min_solidity: 0.1           # Minimum solidity (area / convex hull area)
+  max_aspect_ratio: 20.0      # Maximum bounding-box aspect ratio
+  pad_fraction: 0.12          # Fractional padding around crop
+  enable_watershed: true      # Use watershed to split merged conidia
+  enable_grid_split: true     # Use grid splitting for dense plates
+
+quality_filter:
+  min_laplacian_variance: 100.0    # Minimum Laplacian variance (blur detection)
+  min_ink_density: 0.05            # Minimum foreground fraction
+  max_ink_density: 0.95            # Maximum foreground fraction (avoid solid blobs)
+
+output:
+  size: 224                   # Output crop size for ViT-Small (224x224)
+  create_labeled: false       # Generate labeled crops in labeled/ folder
+  create_metadata_csv: true   # Generate metadata.csv with per-crop info
+  create_report_json: true    # Generate extraction_report.json with summary
+
+taxonomy:
+  enable_morphotype_lookup: true   # Classify by morphotype using knowledge graph
+  morphotype_fallback: "unknown"   # Default morphotype for unmapped genera
